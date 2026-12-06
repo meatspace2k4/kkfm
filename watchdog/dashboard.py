@@ -1092,19 +1092,43 @@ while True:
         sonos_transport: Optional[str] = None
         sonos_last_poll: float = 0.0
 
+        def _relay_host_from_pi() -> str:
+            """The address the Sonos reach the Pi's relay at, as the relay itself reports it
+            (the second router's outer address when the Pi sits behind one; it follows DHCP)."""
+            url = f"http://127.0.0.1:{SONOS_RELAY_PORT}/relay_host"
+            if ssh_target:
+                host = _run_ssh(ssh_target, ["curl", "-s", "-m", "25", url], timeout_s=30.0).strip()
+            else:
+                import urllib.request
+                with urllib.request.urlopen(url, timeout=30) as r:
+                    host = r.read(64).decode(errors="replace").strip()
+            if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+                raise sonos.SonosError(f"relay on the Pi gave no stream address ({host or 'no answer'})")
+            return host
+
         def _stream_url_for_sonos(coord_ip: str) -> str:
-            host = _stream_host(ssh_target)
-            if host in ("127.0.0.1", "localhost", "::1"):
-                host = sonos.local_ip_towards(coord_ip)
-            return f"http://{host}:{SONOS_RELAY_PORT}{SONOS_RELAY_PATH[prof.name]}"
+            return f"http://{_relay_host_from_pi()}:{SONOS_RELAY_PORT}{SONOS_RELAY_PATH[prof.name]}"
 
         # Both players go to the Sonos as an internet-radio station through the relay:
         # live ICY titles, no length cap.
         sonos_radio: bool = True
 
+        def _art_url_from_pi() -> str:
+            """Public URL of the jacket for what is playing now, as the relay reports it."""
+            sid = "hourly" if prof.name == "hourly" else "kkfm"
+            url = f"http://127.0.0.1:{SONOS_RELAY_PORT}/art_url/{sid}"
+            if ssh_target:
+                art = _run_ssh(ssh_target, ["curl", "-s", "-m", "5", url], timeout_s=10.0).strip()
+            else:
+                import urllib.request
+                with urllib.request.urlopen(url, timeout=5) as r:
+                    art = r.read(512).decode(errors="replace").strip()
+            return art if art.startswith("https://") else ""
+
         def _hand_to_sonos(coord_ip: str) -> None:
             station = "Hourly BGM" if prof.name == "hourly" else "KKFM"
-            sonos.set_radio_and_play(coord_ip, _stream_url_for_sonos(coord_ip), station=station)
+            sonos.set_radio_and_play(coord_ip, _stream_url_for_sonos(coord_ip), station=station,
+                                     art=_art_url_from_pi())
 
         sonos_title: Optional[str] = None
 

@@ -69,8 +69,7 @@ JACKET_ALIASES = {"kekebily": "kekebilly", "rocknroll": "rockenroll", "town": "d
 _jackets = {}
 _art_files = set()
 _journal_art = {}
-_pending_track = {}
-# Watchdog snapshots (same data the TUI dashboard shows).
+_pending_track = {}# Watchdog snapshots (same data the TUI dashboard shows).
 STATUS_FILES = {
     "kkfm": os.environ.get("SMAPI_KKFM_STATUS", "/run/kkfm-watchdog/log_status.json"),
     "hourly": os.environ.get("SMAPI_HOURLY_STATUS", "/run/kkfm-hourly/log_status.json"),
@@ -129,19 +128,71 @@ def _source_ip_toward(target):
         s.close()
 
 
+# Random per-process id served at /id on the audio port: an address that answers with it
+# forwards the audio port to this process.
+INSTANCE_ID = secrets.token_hex(8)
+_fwd = {"host": None, "at": 0.0}
+_fwd_lock = threading.Lock()
+
+
+def _forwards_to_us(host, timeout=1.0):
+    try:
+        with urllib.request.urlopen(f"http://{host}:{AUDIO_PORT}/id", timeout=timeout) as r:
+            return r.read(64).decode(errors="replace").strip() == INSTANCE_ID
+    except Exception:
+        return False
+
+
+def _find_forwarder(near):
+    """Scan near's /24 for the router address that forwards the audio port back to us."""
+    import concurrent.futures as cf
+    parts = near.split(".")
+    if len(parts) != 4:
+        return None
+    hosts = [".".join(parts[:3] + [str(i)]) for i in range(1, 255)]
+    hosts.sort(key=lambda h: h != near)
+    with cf.ThreadPoolExecutor(64) as ex:
+        for host, ok in zip(hosts, ex.map(lambda h: _forwards_to_us(h, 0.8), hosts)):
+            if ok:
+                return host
+    return None
+
+
 def _stream_host():
     """The address the players reach the audio port at, when it is not one of the Pi's own:
-    SMAPI_STREAM_HOST, or the first line of the file stream_host beside this script. The Pi
-    behind a second router has no address the players can reach; they reach that router's
-    outer address, where it forwards the audio port to the Pi."""
+    SMAPI_STREAM_HOST, or the router address in the file stream_host beside this script. The
+    Pi behind a second router has no address the players can reach; they reach that router's
+    outer address, where it forwards the audio port to the Pi. That outer address comes from
+    DHCP and moves, so it is checked (it must answer /id with our id) and, when it has moved,
+    found again on the same /24 and written back to the file."""
     host = os.environ.get("SMAPI_STREAM_HOST", "").strip()
     if host:
         return host
     try:
         with open(STREAM_HOST_FILE) as f:
-            return f.readline().strip()
+            saved = f.readline().strip()
     except OSError:
+        saved = ""
+    if not saved:
         return ""
+    with _fwd_lock:
+        if _fwd["host"] == saved and time.time() - _fwd["at"] < 60:
+            return saved
+        if _forwards_to_us(saved):
+            _fwd.update(host=saved, at=time.time())
+            return saved
+        found = _find_forwarder(saved)
+        if not found:
+            print(f"[smapi] stream host {saved} no longer forwards :{AUDIO_PORT} and no other address on its /24 does", flush=True)
+            return saved
+        print(f"[smapi] stream host moved {saved} -> {found}", flush=True)
+        try:
+            with open(STREAM_HOST_FILE, "w") as f:
+                f.write(found + "\n")
+        except OSError as e:
+            print(f"[smapi] cannot save stream_host: {e}", flush=True)
+        _fwd.update(host=found, at=time.time())
+        return found
 
 
 def lan_ip():
@@ -151,13 +202,18 @@ def lan_ip():
     if host:
         return host
     with _lan_lock:
-        if _lan_cache["ip"] and time.time() - _lan_cache["at"] < 600:
-            return _lan_cache["ip"]
-        ip = next((a for a in _local_ipv4s() if _find_sonos_player(a)), None)
+        # DHCP can move the Pi at any time: a cached address is only good while it is
+        # still assigned to one of our interfaces, and a stale one is never handed out.
+        local = _local_ipv4s()
+        cached = _lan_cache["ip"]
+        if cached and cached in local and time.time() - _lan_cache["at"] < 600:
+            return cached
+        ip = next((a for a in local if _find_sonos_player(a)), None)
         ip = ip or _source_ip_toward("8.8.8.8")
         if ip:
             _lan_cache.update(ip=ip, at=time.time())
-        return ip or _lan_cache["ip"]
+            return ip
+        return cached if cached in local else (local[0] if local else None)
 
 
 def stream_url(sid):
@@ -480,12 +536,21 @@ def open_source(sid):
     return upstream, upstream.close
 
 
+# The players run on the Pi's clock and the Sonos plays on its own. Each second of source
+# audio is stretched to (rate / (rate - HLS_DRIFT_HZ)) seconds (~208 ppm at 48 kHz, far below
+# hearing), so the stream always carries more audio than the Sonos plays and its buffer never
+# drains; the extra only moves it behind the live edge, which HLS_KEEP covers.
+HLS_SOURCE_RATE = 48000
+HLS_DRIFT_HZ = 10
+
+
 def open_hls_source(sid):
     """AAC (ADTS) byte source for HLS; Sonos rejects MP3 packed-audio segments."""
     src = (f"http://{UPSTREAM_HOST}:{KKFM_PORT}/stream.wav" if sid == "kkfm"
            else f"http://{UPSTREAM_HOST}:{RADIO_PORT}/radio.mp3")
     proc = subprocess.Popen(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-seekable", "0", "-i", src,
+         "-af", f"asetrate={HLS_SOURCE_RATE - HLS_DRIFT_HZ},aresample={HLS_SOURCE_RATE}",
          "-c:a", "aac", "-b:a", AAC_BITRATE, "-f", "adts", "-"],
         stdout=subprocess.PIPE)
 
@@ -501,7 +566,12 @@ def open_hls_source(sid):
 # (WXXX "artworkURL_<w>x"). Segments are cut on ADTS frame boundaries; a producer runs only
 # while a player keeps polling.
 HLS_SEGMENT_S = float(os.environ.get("SMAPI_HLS_SEGMENT_S", "2"))
-HLS_WINDOW = 8
+# Playlist window and segment retention. An all-night listener drifts behind the live edge
+# (rebuffers, clock drift); with only 8 segments (16 s) kept, its next segment fell out of the
+# window and 404'd/skipped, which is the morning stutter. Keep 15 min of segments fetchable and
+# list 2 min of them, so a lagging player keeps getting contiguous audio.
+HLS_WINDOW = int(os.environ.get("SMAPI_HLS_WINDOW", "60"))
+HLS_KEEP = max(HLS_WINDOW, int(os.environ.get("SMAPI_HLS_KEEP", "450")))
 ART_SIZES = (640, 1280)
 HLS_IDLE_S = 60
 # The segments' PRIV timestamp (90 kHz) counted up from the producer's start without limit; past
@@ -544,7 +614,7 @@ def id3_tag(pts90k, title, artist, art):
 class HlsStream:
     def __init__(self, sid):
         self.sid = sid
-        self.segments = collections.deque(maxlen=HLS_WINDOW)  # (seq, duration, bytes, discontinuity seq)
+        self.segments = collections.deque(maxlen=HLS_KEEP)  # (seq, duration, bytes, discontinuity seq)
         self.cond = threading.Condition()
         self.last_access = 0.0
         self.thread = None
@@ -561,7 +631,7 @@ class HlsStream:
     def _run(self):
         src, close = open_hls_source(self.sid)
         print(f"[hls] {self.sid} producer started", flush=True)
-        buf, frames, seg_samples, rate, pts = b"", [], 0, 48000, 0
+        buf, frames, seg_samples, rate, pts, epoch_samples = b"", [], 0, 48000, 0, 0
         dseq = 0   # bumped each time the timestamp wraps (PTS_WRAP)
         try:
             while time.time() - self.last_access < HLS_IDLE_S:
@@ -596,9 +666,10 @@ class HlsStream:
                             self.segments.append((self.seq, seg_samples / rate, data, dseq))
                             self.seq += 1
                             self.cond.notify_all()
-                        pts += seg_samples * 90000 // rate
+                        epoch_samples += seg_samples
+                        pts = epoch_samples * 90000 // rate
                         if pts >= PTS_WRAP:
-                            pts, dseq = 0, dseq + 1
+                            epoch_samples, pts, dseq = 0, 0, dseq + 1
                         frames, seg_samples = [], 0
                 buf = buf[i:]
         except OSError:
@@ -611,7 +682,7 @@ class HlsStream:
         self.touch()
         with self.cond:
             self.cond.wait_for(lambda: len(self.segments) >= 3, timeout=15)
-            segs = list(self.segments)
+            segs = list(self.segments)[-HLS_WINDOW:]
         if not segs:
             return None
         lines = ["#EXTM3U", "#EXT-X-VERSION:3",
@@ -629,9 +700,11 @@ class HlsStream:
     def segment(self, seq):
         self.touch()
         with self.cond:
-            for s, _, data, _ in self.segments:
-                if s == seq:
-                    return data
+            if not self.segments:
+                return None
+            k = seq - self.segments[0][0]
+            if 0 <= k < len(self.segments) and self.segments[k][0] == seq:
+                return self.segments[k][2]
         return None
 
 
@@ -653,6 +726,14 @@ class AudioHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path in ("/id", "/relay_host"):
+            body = INSTANCE_ID if path == "/id" else (lan_ip() or "")
+            self._send_bytes(body.encode(), "text/plain")
+            return
+        m = re.fullmatch(r"/art_url/(\w+)", path)
+        if m and m.group(1) in STREAMS:
+            self._send_bytes(art_url(m.group(1)).encode(), "text/plain")
+            return
         m = re.fullmatch(r"/hls/(\w+)\.m3u8", path)
         if m and m.group(1) in HLS:
             pl = HLS[m.group(1)].playlist()

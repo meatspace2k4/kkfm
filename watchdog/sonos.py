@@ -176,7 +176,7 @@ def radio_uri(http_url: str) -> str:
     return http_url
 
 
-def set_radio_and_play(coordinator_ip: str, http_url: str, station: str = "KKFM") -> None:
+def set_radio_and_play(coordinator_ip: str, http_url: str, station: str = "KKFM", art: str = "") -> None:
     meta = (
         '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
         'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
@@ -184,6 +184,7 @@ def set_radio_and_play(coordinator_ip: str, http_url: str, station: str = "KKFM"
         '<item id="R:0/0/0" parentID="R:0/0" restricted="true">'
         f"<dc:title>{html.escape(station)}</dc:title>"
         "<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>"
+        + (f"<upnp:albumArtURI>{html.escape(art)}</upnp:albumArtURI>" if art else "") +
         '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">SA_RINCON65031_</desc>'
         "</item></DIDL-Lite>"
     )
